@@ -2,21 +2,20 @@
 
 # Risk-Controlled Certification for Accelerated Low-Field MRI Reconstruction
 
-This project reconstructs accelerated low-field brain MRI scans and determines the reliability of each slice. A cost-effective reconstructor processes every slice. 
-A risk-controlled gate then certifies the slices it deems reliable, providing a risk guarantee, while flagging the others for review. The gate is the key innovation. 
-The work focuses on the M4Raw low-field dataset, characterized by high noise levels where reliable quality control is essential.
+This project restores accelerated low-field brain MRI scans and assesses the trustworthiness of each reconstructed slice. Each slice is processed by a low-cost reconstructor, followed by a risk-controlled gate that 
+certifies the slices it deems reliable and flags the others for review. This approach ensures the certified set provides a risk guarantee rather than an informal score. The key innovation is this gate. The project 
+uses the M4Raw low-field dataset, where high noise levels make reliable quality control essential.
 
 ## How the system works
 
-Each slice traverses the system only once. A low-cost reconstructor processes the undersampled, single-repetition slice, producing a magnitude image in a single forward pass; 
-here, 'low-cost' refers to computational expense, not image quality. The reconstructor is a CNN-based, end-to-end variational network that learns coil sensitivity maps and 
-enforces sensitivity-weighted data consistency. The same pass also produces a data-consistency residual.
+Each slice passes through the system only once. A low-cost reconstructor quickly creates a magnitude image from the undersampled, single-repetition slice in a single forward pass, where 'low-cost' refers to computational 
+effort rather than image quality. This reconstructor is a convolutional, end-to-end variational network that learns coil sensitivity maps and enforces sensitivity-weighted data consistency. The same pass also produces a 
+data-consistency residual at no extra cost.
 
-The gate interprets residual as an uncertainty score. It was calibrated using a separate set, where it adjusts one threshold per contrast to ensure the mean structural error 
-of the certified set remains within a specified tolerance. This threshold is based on an empirical-Bernstein bound with a Bonferroni correction across a limited set of candidates, 
-ensuring that the guarantee is probabilistic rather than heuristic.
+The gate interprets this residual as an uncertainty measure. During calibration on a separate set, it fits one threshold per contrast so that the average structural error of certified slices remains within a set tolerance. 
+Each threshold is derived from an empirical-Bernstein bound with a Bonferroni correction over a small set of candidates, making the guarantee probabilistic rather than heuristic.
 
-From there, the decision is immediate. A slice whose residual falls below the contrast threshold is certified, and any slice above that threshold is flagged for review or further acquisition.
+The next step is straightforward, with slices having residuals below the contrast-specific threshold certified and those above flagged for review or further acquisition.
 
 ## The reconstructor
 
@@ -97,10 +96,11 @@ held in every resample against a 90 percent target. The single-split result is n
 
 ## Limitations and future work
 
-The shipped system serves as the reconstructor and the gate. The escalation stage that would repair flagged slices is not included, which is a measured outcome rather than a gap. Two escalation models 
-were tested. One was a self-supervised denoiser trained on independent repetition pairs. The other was a supervised refiner trained against the clean multi-repetition target. Neither improved the flagged 
-FLAIR slices. The low-cost reconstructor already removes most recoverable noise from a single low-field scan and is, in fact, cleaner than the multi-repetition reference it is scored against, so a single-contrast 
-model adds nothing. The flagged contrast sits just above the operating threshold, near 0.225, leaving little headroom. Noisier acquisitions are a different story. The system flags those slices correctly, which is the intended behavior.
+The shipped system functions as both the reconstructor and the gate. It does not include an escalation stage for repairing flagged slices; this is a deliberate design choice rather than a deficiency. 
+Two escalation models were tested: a self-supervised denoiser trained on independent repetition pairs, and a supervised refiner trained against a clean multi-repetition target. Neither model improved 
+the flagged FLAIR slices. The low-cost reconstructor already effectively removes most of the recoverable noise from a single low-field scan and is actually cleaner than the multi-repetition reference 
+used for scoring, so adding a single-contrast model provides no benefit. The flagged contrast value is just above the operating threshold, near 0.225, leaving little margin for adjustment. Noisier acquisitions 
+are a different case; the system correctly flags those slices, which is its intended function.
 
 
 A few approaches could still improve the flagged contrast. The most straightforward is multi-contrast reconstruction. The T1 and T2 images of the same subject reconstruct well and share anatomy with FLAIR. 
@@ -123,9 +123,6 @@ python evaluation/sweep.py       # risk and certification frontier
 
 The repository includes the data pipeline but not the M4Raw scans or the trained reconstructor weights. Download M4Raw, place its `.h5` files in `data/`, and run training first so that `checkpoints/reconstructor/best.pt` 
 exists before calibration and evaluation. The gate file at `checkpoints/gate.json` is produced during calibration.
-
-Run the preflight first. It exercises the complex k-space paths on the active device and reports pass or fail per operation. This matters most on Apple silicon, where support for complex FFT has varied across PyTorch versions. 
-On CUDA or CPU it is a quick confirmation. Training is resumable, so if it stops you can rerun it and it continues from the latest checkpoint.
 
 A containerized run that covers calibration, evaluation, the sweep, and the test suite is described in `DOCKER.md`.
 
