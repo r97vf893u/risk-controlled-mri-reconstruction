@@ -1,4 +1,4 @@
-"""Cheap reconstruction stage. An end-to-end variational network (E2E-VarNet, Sriram et al. 2020)
+"""The inexpensive reconstruction stage. An end-to-end variational network (E2E-VarNet, Sriram et al. 2020)
 incorporates learned sensitivity-map estimation and sensitivity-weighted (SENSE) soft data consistency.
 The README explains the cascade update, sensitivity maps, and the data-consistency residual that
 the gate calibrates on.

@@ -2,7 +2,7 @@
 import numpy as np
 
 
-def risk_controlled_threshold(scores, errors, epsilon, alpha, candidates=16):
+def risk_controlled_threshold(scores, errors, epsilon, alpha, candidates=8):
     """Largest residual threshold whose accepted-set risk stays under epsilon.
 
     The file uses an empirical-Bernstein upper bound (Maurer-Pontil) over a fixed grid of acceptance
@@ -26,7 +26,7 @@ def risk_controlled_threshold(scores, errors, epsilon, alpha, candidates=16):
     return float(scores[grid[np.flatnonzero(valid)[-1]]])
 
 
-def mondrian_thresholds(scores, errors, groups, epsilon, alpha, minimum, candidates=16):
+def mondrian_thresholds(scores, errors, groups, epsilon, alpha, minimum, candidates=8):
     """One risk-controlled threshold per group; groups with too few slices default to escalate."""
     scores, errors, groups = np.asarray(scores), np.asarray(errors), np.asarray(groups)
     thresholds = {}
