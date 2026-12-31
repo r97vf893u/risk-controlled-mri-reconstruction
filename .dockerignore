@@ -15,6 +15,7 @@ EDA/**
 .venv/**
 venv/**
 .DS_Store
+.idea/**
 Dockerfile
 .dockerignore
 docker-compose.yml

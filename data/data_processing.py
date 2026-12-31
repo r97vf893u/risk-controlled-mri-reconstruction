@@ -1,4 +1,4 @@
-"""M4Raw reconstruction data: k-space transforms, undersampling, and noisy/clean slice pairs."""
+"""M4Raw k-space transforms, undersampling, and pairs of input and target slices."""
 import os
 from pathlib import Path
 
@@ -9,6 +9,9 @@ import torch
 from torch.utils.data import Dataset
 
 SEED = 0
+ACCELERATION = 4
+CENTER_FRACTION = 0.08
+EDGE = 8
 CONTRASTS = ("T1", "T2", "FLAIR")
 SPLITS = {"train": 0.5, "monitor": 0.1, "calibrate": 0.3, "eval": 0.1}
 
@@ -31,7 +34,7 @@ def clear_cache(device):
 
 
 def worker_count():
-    """Portable DataLoader worker count, capped to spare cores and bound prefetch memory."""
+    """Worker processes that leave one core free, capped to limit prefetch memory."""
     return min(8, max((os.cpu_count() or 1) - 1, 0))
 
 
@@ -57,14 +60,8 @@ def rss(coil_images):
 
 
 def zero_filled(masked_kspace):
-    """Zero-filled magnitude image: inverse transform then coil combine."""
+    """Coil-combined magnitude image from the inverse transform of masked k-space."""
     return rss(ifft2c(masked_kspace))
-
-
-def slice_scale(masked_kspace):
-    """Per-sample magnitude scale from the zero-filled image, guarded against zeros."""
-    peak = zero_filled(masked_kspace).amax(dim=(-2, -1)).clamp_min(1e-8)
-    return peak.view(-1, 1, 1)
 
 
 def preflight():
@@ -79,15 +76,33 @@ def preflight():
             "view_complex": view_ok, "coil_combine": combine_ok}
 
 
-def cartesian_mask(width, acceleration, center_fraction, rng):
-    """fastMRI-style 1D phase-encode mask with a fully sampled center, returned as floats."""
-    center = round(width * center_fraction)
-    span = max(width - center, 1)
-    prob = float(np.clip((width / acceleration - center) / span, 0.0, 1.0))
-    mask = rng.random(width) < prob
-    start = (width - center) // 2
-    mask[start:start + center] = True
-    return torch.from_numpy(mask).to(torch.float32)
+def center_band(width, fraction):
+    """Slice of the fully sampled central phase-encode lines."""
+    lines = round(width * fraction)
+    start = (width - lines) // 2
+    return slice(start, start + lines)
+
+
+def acquired_lines(kspace):
+    """Boolean phase-encode lines holding signal, since M4Raw zero-pads k-space to the image width."""
+    return kspace.abs().amax(dim=(-3, -2)) > 0
+
+
+def edge_power(masked_kspace, mask):
+    """Mean noise power per sample and coil, measured on sampled lines at the readout edges of k-space."""
+    edges = torch.cat([masked_kspace[..., :EDGE, :], masked_kspace[..., -EDGE:, :]], dim=-2)
+    return (edges.abs() ** 2).sum(dim=(-2, -1)) / (2 * EDGE * mask.sum(dim=-1, keepdim=True))
+
+
+def cartesian_mask(acquired, acceleration, center_fraction, rng):
+    """fastMRI-style 1D mask with a sampled center, drawn from the acquired lines only."""
+    band = center_band(len(acquired), center_fraction)
+    center = band.stop - band.start
+    lines = int(acquired.sum())
+    prob = np.clip((lines / acceleration - center) / max(lines - center, 1), 0.0, 1.0)
+    mask = rng.random(len(acquired)) < prob
+    mask[band] = True
+    return (torch.from_numpy(mask) & acquired).float()
 
 
 def scan_index(folder):
@@ -99,6 +114,8 @@ def scan_index(folder):
         if contrast is None:
             continue
         rows.append((str(path), study, contrast, int(token[len(contrast):])))
+    if not rows:
+        raise FileNotFoundError(f"no M4Raw .h5 files under {folder}")
     return pd.DataFrame(rows, columns=["path", "study", "contrast", "rep"])
 
 
@@ -117,37 +134,42 @@ def rss_slices(paths, z):
     return torch.stack(images)
 
 
-def volume_depth(path):
-    """Slice count shared by k-space and reconstruction in one file."""
+def scan_header(path):
+    """Patient identifier and slice count of one file."""
     with h5py.File(path, "r") as handle:
-        return min(handle["kspace"].shape[0], handle["reconstruction_rss"].shape[0])
+        return handle.attrs["patient_id"], handle["kspace"].shape[0]
 
 
 def scan_groups(dataset, fractions, seed):
-    """Disjoint subject-level item indices per named fraction, keeping every study wholly in one group."""
-    study = dataset.scans.index.get_level_values("study")
-    studies = study.unique().to_numpy()
-    rng = np.random.default_rng(seed)
-    order = rng.permutation(len(studies))
+    """Item indices per named fraction, keeping every patient wholly in one group."""
+    subjects = np.unique(dataset.subjects)
+    order = np.random.default_rng(seed).permutation(subjects)
     edges = np.cumsum([round(len(order) * f) for f in fractions.values()])[:-1]
-    owner = {studies[s]: name for name, chunk in zip(fractions, np.split(order, edges)) for s in chunk}
+    owner = {s: name for name, chunk in zip(fractions, np.split(order, edges)) for s in chunk}
     groups = {name: [] for name in fractions}
     for i, (scan, _) in enumerate(dataset.items):
-        groups[owner[study[scan]]].append(i)
+        groups[owner[dataset.subjects[scan]]].append(i)
     return groups
 
 
 class M4RawSlices(Dataset):
-    """Slices paired as undersampled single-repetition input and multi-repetition clean target."""
+    """Slices pairing the first repetition, undersampled and full, with the mean of the others.
 
-    def __init__(self, folder, acceleration=4, center_fraction=0.08, seed=SEED):
+    Input and target share no measurement, which keeps their noise independent. Masks are fixed
+    by the seed, epoch, and index; only training advances the epoch.
+    """
+
+    def __init__(self, folder, acceleration=ACCELERATION, center_fraction=CENTER_FRACTION, seed=SEED):
         index = scan_index(folder)
         self.scans = index.sort_values("rep").groupby(["study", "contrast"])["path"].apply(list)
+        if self.scans.map(len).min() < 2:
+            raise ValueError("every scan needs a repetition besides the input to form its target")
         self.acceleration = acceleration
         self.center_fraction = center_fraction
         self.seed = seed
-        self.items = [(s, z) for s, paths in enumerate(self.scans)
-                      for z in range(volume_depth(paths[0]))]
+        self.epoch = 0
+        self.subjects, depths = zip(*(scan_header(paths[0]) for paths in self.scans))
+        self.items = [(scan, z) for scan, depth in enumerate(depths) for z in range(depth)]
 
     def __len__(self):
         return len(self.items)
@@ -156,21 +178,22 @@ class M4RawSlices(Dataset):
         scan, z = self.items[idx]
         paths = self.scans.iloc[scan]
         kspace = kspace_slice(paths[0], z)
+        rng = np.random.default_rng((self.seed, self.epoch, idx))
+        mask = cartesian_mask(acquired_lines(kspace), self.acceleration, self.center_fraction, rng)
         images = rss_slices(paths, z)
-        rng = np.random.default_rng((self.seed, idx))
-        mask = cartesian_mask(kspace.shape[-1], self.acceleration, self.center_fraction, rng)
-        study, contrast = self.scans.index[scan]
         return {
             "masked_kspace": kspace * mask,
             "mask": mask,
-            "target": images.mean(dim=0),
-            "study": study,
-            "contrast": contrast,
+            "full": images[0],
+            "target": images[1:].mean(dim=0),
+            "subject": self.subjects[scan],
+            "contrast": self.scans.index[scan][1],
         }
+
 
 if __name__ == "__main__":
     report = preflight()
-    print(f"device {report['device']}")
-    print(f"fft round-trip   {'ok' if report['fft_roundtrip'] else 'FAIL'}")
+    print(f"device            {report['device']}")
+    print(f"fft round-trip    {'ok' if report['fft_roundtrip'] else 'FAIL'}")
     print(f"real-complex view {'ok' if report['view_complex'] else 'FAIL'}")
-    print(f"coil combine     {'ok' if report['coil_combine'] else 'FAIL'}")
+    print(f"coil combine      {'ok' if report['coil_combine'] else 'FAIL'}")

@@ -1,27 +1,19 @@
 # Python
 __pycache__/
 *.py[cod]
-*.egg-info/
 .ipynb_checkpoints/
+.pytest_cache/
 
 # Virtual environments
 .venv/
 venv/
-env/
 
-# macOS
+# System and editor
 .DS_Store
+.idea/
 
-# Data, large, download separately from the M4Raw record
+# Data, weights, and logs
 *.zip
 *.h5
-data/multicoil_train/
-data/multicoil_val/
-
-# Trained weights, large, regenerate with train.py
 *.pt
-checkpoints/reconstructor/
-
-# JetBrains IDE
-.idea/
-.Rhistory
+*.log

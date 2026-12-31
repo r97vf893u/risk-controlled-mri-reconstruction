@@ -1,21 +1,11 @@
-"""The inexpensive reconstruction stage. An end-to-end variational network (E2E-VarNet, Sriram et al. 2020)
-incorporates learned sensitivity-map estimation and sensitivity-weighted (SENSE) soft data consistency.
-The README explains the cascade update, sensitivity maps, and the data-consistency residual that
-the gate calibrates on.
-
+"""End-to-end variational network (E2E-VarNet, Sriram et al. 2020) with learned sensitivity maps,
+sensitivity-weighted soft data consistency, and the residual that the gate calibrates on.
 """
-import sys
-from pathlib import Path
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "data"))
-sys.path.insert(0, str(ROOT))
-
-from data_processing import fft2c, ifft2c, rss
+from data_processing import CENTER_FRACTION, center_band, fft2c, ifft2c, rss
 
 
 def as_channels(x):
@@ -34,10 +24,8 @@ def as_complex(x):
 def center_mask(kspace, fraction):
     """k-space with all but the fully sampled central (ACS) phase-encode lines zeroed."""
     width = kspace.shape[-1]
-    center = round(width * fraction)
-    start = (width - center) // 2
     keep = torch.zeros(width, device=kspace.device)
-    keep[start:start + center] = 1.0
+    keep[center_band(width, fraction)] = 1.0
     return kspace * keep
 
 
@@ -115,7 +103,7 @@ class SensitivityNet(nn.Module):
         b, c, h, w = coils.shape
         refined = as_complex(self.unet(as_channels(coils.reshape(b * c, 1, h, w))))
         maps = refined.reshape(b, c, h, w)
-        return maps / rss(maps).unsqueeze(1).clamp_min(1e-12)
+        return maps / rss(maps).unsqueeze(1)
 
 
 class VarNetBlock(nn.Module):
@@ -141,44 +129,20 @@ class VarNetBlock(nn.Module):
 
 
 class Reconstructor(nn.Module):
-    """Cheap stage: E2E-VarNet producing a magnitude image and its data-consistency residual."""
+    """E2E-VarNet producing a magnitude image and its per-sample data-consistency residual."""
 
-    def __init__(self, coils, cascades=5, chans=18, sens_chans=8, depth=4, center_fraction=0.08):
+    def __init__(self, cascades=5, chans=18, sens_chans=8, depth=4, center_fraction=CENTER_FRACTION):
         super().__init__()
         self.center_fraction = center_fraction
         self.sense = SensitivityNet(sens_chans, depth)
         self.blocks = nn.ModuleList(VarNetBlock(chans, depth) for _ in range(cascades))
 
-    def cascade(self, masked_kspace, mask):
-        """Run every cascade and return the refined multi-coil k-space."""
+    def forward(self, masked_kspace, mask):
+        view = mask.view(mask.shape[0], 1, 1, -1)
         maps = self.sense(masked_kspace, self.center_fraction)
-        view = mask.view(mask.shape[0], 1, 1, -1).to(masked_kspace.real.dtype)
         kspace = masked_kspace
         for block in self.blocks:
             kspace = block(kspace, masked_kspace, view, maps)
-        return kspace
-
-    def forward(self, masked_kspace, mask):
-        return rss(ifft2c(self.cascade(masked_kspace, mask)))
-
-    def scored(self, masked_kspace, mask):
-        """Reconstructed magnitude image and its per-sample data-consistency residual."""
-        kspace = self.cascade(masked_kspace, mask)
-        image = rss(ifft2c(kspace))
-        view = mask.view(mask.shape[0], 1, 1, -1).to(masked_kspace.real.dtype)
         gap = (kspace - masked_kspace).abs() * view
-        residual = gap.sum(dim=(-3, -2, -1)) / view.expand_as(gap).sum(dim=(-3, -2, -1)).clamp_min(1.0)
-        return image, residual
-
-
-if __name__ == "__main__":
-    coils = 4
-    model = Reconstructor(coils, cascades=5)
-    sample = torch.randn(2, coils, 256, 256, dtype=torch.complex64)
-    sample_mask = (torch.rand(2, 256) > 0.5).float()
-    output = model(sample, sample_mask)
-    scored_image, score = model.scored(sample, sample_mask)
-    match = torch.allclose(output, scored_image, atol=1e-5)
-    print("output:", tuple(output.shape), "| residual:", tuple(score.shape),
-          "| scored matches forward:", match,
-          "| params:", sum(p.numel() for p in model.parameters()))
+        measured = view.expand_as(gap).sum(dim=(-3, -2, -1)).clamp_min(1.0)
+        return rss(ifft2c(kspace)), gap.sum(dim=(-3, -2, -1)) / measured

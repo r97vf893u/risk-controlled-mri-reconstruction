@@ -1,54 +1,63 @@
-"""Training for the cheap reconstructor: per-slice normalization, L1 plus structural loss, resumable."""
+"""Resumable reconstructor training with L1 plus structural loss on normalized slices."""
+import copy
+import math
 import sys
 from pathlib import Path
 
 import torch
 import torch.nn.functional as F
-from torch.utils.data import DataLoader, Subset
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "data"))
-sys.path.insert(0, str(ROOT / "src"))
+sys.path[:0] = [str(ROOT / "src"), str(ROOT / "data")]
 
-from data_processing import (M4RawSlices, slice_scale, active_device, clear_cache,
-                             scan_groups, worker_count, SPLITS, SEED)
+from data_processing import M4RawSlices, active_device, clear_cache, scan_groups, SPLITS, SEED
+from metrics import normalized_batch, ssim
+from pipeline import CHECKPOINT, CKPT_DIR, DATA_DIR, data_record, matching_state, split_batches
 from reconstructor import Reconstructor
-from metrics import ssim
 
-DATA_DIR = ROOT / "data"
-CKPT_DIR = ROOT / "checkpoints" / "reconstructor"
 EPOCHS = 30
-BATCH = 4
 LR = 1e-3
-ACCELERATION = 4
-CENTER_FRACTION = 0.08
-CASCADES = 5
 SSIM_WEIGHT = 0.5
 KEEP_CHECKPOINTS = 3
 
 
-def reconstruction_loss(model, batch, ssim_weight, device):
-    """L1 plus structural loss on per-sample normalized magnitude images."""
-    kspace = batch["masked_kspace"].to(device)
-    mask = batch["mask"].to(device)
-    target = batch["target"].to(device)
-    scale = slice_scale(kspace)
-    pred = model(kspace / scale.unsqueeze(1), mask)
-    target = target / scale
-    return F.l1_loss(pred, target) + ssim_weight * (1 - ssim(pred, target).mean())
+def reconstruction_loss(model, batch, device):
+    """L1 plus weighted structural loss on normalized magnitude images."""
+    kspace, mask, _, target = normalized_batch(batch, device)
+    pred, _ = model(kspace, mask)
+    return F.l1_loss(pred, target) + SSIM_WEIGHT * (1 - ssim(pred, target).mean())
 
 
-def newest_checkpoint(folder):
-    """Most recent epoch checkpoint path, or None when starting fresh."""
-    points = sorted(folder.glob("epoch_*.pt"))
-    return points[-1] if points else None
+def epoch_loss(model, batches, device, optimizer=None):
+    """Mean per-slice loss over one pass, updating the weights when an optimizer is given."""
+    training = optimizer is not None
+    model.train(training)
+    total, count = 0.0, 0
+    with torch.set_grad_enabled(training):
+        for batch in batches:
+            loss = reconstruction_loss(model, batch, device)
+            if training:
+                optimizer.zero_grad()
+                loss.backward()
+                optimizer.step()
+            total += loss.item() * len(batch["mask"])
+            count += len(batch["mask"])
+    clear_cache(device)
+    if not math.isfinite(total):
+        raise FloatingPointError("training diverged to a non-finite loss")
+    return total / count
 
 
-def prune_checkpoints(folder, keep):
-    """Delete all but the most recent epoch checkpoints, leaving best.pt untouched."""
-    points = sorted(folder.glob("epoch_*.pt"))
-    for path in points[:-keep]:
-        path.unlink()
+def epoch_checkpoints(folder):
+    """Epoch checkpoints from oldest to newest."""
+    return sorted(folder.glob("epoch_*.pt"))
+
+
+def save_atomic(state, path):
+    """Write through a temporary file; a crash cannot leave a truncated checkpoint."""
+    partial = path.with_suffix(".tmp")
+    torch.save(state, partial)
+    partial.replace(path)
 
 
 if __name__ == "__main__":
@@ -56,52 +65,38 @@ if __name__ == "__main__":
     device = active_device()
     CKPT_DIR.mkdir(parents=True, exist_ok=True)
 
-    dataset = M4RawSlices(DATA_DIR, acceleration=ACCELERATION, center_fraction=CENTER_FRACTION)
+    dataset = M4RawSlices(DATA_DIR)
     groups = scan_groups(dataset, SPLITS, SEED)
-    workers = worker_count()
-    train_loader = DataLoader(Subset(dataset, groups["train"]), batch_size=BATCH, shuffle=True,
-                              num_workers=workers, persistent_workers=workers > 0)
-    monitor_loader = DataLoader(Subset(dataset, groups["monitor"]), batch_size=BATCH, shuffle=False,
-                                num_workers=workers, persistent_workers=workers > 0)
+    for name, items in groups.items():
+        patients = {dataset.subjects[dataset.items[i][0]] for i in items}
+        print(f"{name:9s} patients {len(patients):3d} | slices {len(items):4d}")
+    train_set = copy.copy(dataset)
+    train_batches = split_batches(train_set, groups["train"], shuffle=True)
+    monitor_batches = split_batches(dataset, groups["monitor"])
 
-    model = Reconstructor(coils=4, cascades=CASCADES).to(device)
+    model = Reconstructor().to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=LR)
 
     start_epoch, best_val = 0, float("inf")
-    latest = newest_checkpoint(CKPT_DIR)
-    if latest is not None:
-        state = torch.load(latest, map_location=device)
+    saved = epoch_checkpoints(CKPT_DIR)
+    if saved:
+        state = matching_state(saved[-1], dataset, device)
         model.load_state_dict(state["model"])
         optimizer.load_state_dict(state["optimizer"])
         start_epoch, best_val = state["epoch"] + 1, state["best_val"]
         print(f"resumed at epoch {start_epoch}")
 
     for epoch in range(start_epoch, EPOCHS):
-        model.train()
-        running = 0.0
-        for batch in train_loader:
-            optimizer.zero_grad()
-            loss = reconstruction_loss(model, batch, SSIM_WEIGHT, device)
-            loss.backward()
-            optimizer.step()
-            running += loss.item()
-
-        model.eval()
-        held = 0.0
-        with torch.no_grad():
-            for batch in monitor_loader:
-                held += reconstruction_loss(model, batch, SSIM_WEIGHT, device).item()
-
-        clear_cache(device)
-
-        train_loss = running / max(len(train_loader), 1)
-        val_loss = held / max(len(monitor_loader), 1)
+        torch.manual_seed(SEED + epoch)
+        train_set.epoch = epoch
+        train_loss = epoch_loss(model, train_batches, device, optimizer)
+        val_loss = epoch_loss(model, monitor_batches, device)
         improved = val_loss < best_val
         best_val = min(best_val, val_loss)
-        state = {"model": model.state_dict(), "optimizer": optimizer.state_dict(),
-                 "epoch": epoch, "best_val": best_val}
-        torch.save(state, CKPT_DIR / f"epoch_{epoch:03d}.pt")
+        state = {"model": model.state_dict(), "best_val": best_val, "data": data_record(dataset)}
         if improved:
-            torch.save(state, CKPT_DIR / "best.pt")
-        prune_checkpoints(CKPT_DIR, KEEP_CHECKPOINTS)
+            save_atomic(state, CHECKPOINT)
+        save_atomic(state | {"optimizer": optimizer.state_dict(), "epoch": epoch}, CKPT_DIR / f"epoch_{epoch:03d}.pt")
+        for path in epoch_checkpoints(CKPT_DIR)[:-KEEP_CHECKPOINTS]:
+            path.unlink()
         print(f"epoch {epoch:03d} | train {train_loss:.4f} | monitor {val_loss:.4f}")

@@ -1,49 +1,93 @@
-"""Uncertainty gate. Empirical-Bernstein risk control of residual thresholds and the accept decision."""
+"""Risk-controlled gate. A noise limit and Learn-then-Test residual thresholds with patients as the sampling unit."""
 import numpy as np
 
+from data_processing import SEED
 
-def risk_controlled_threshold(scores, errors, epsilon, alpha, candidates=8):
-    """Largest residual threshold whose accepted-set risk stays under epsilon.
 
-    The file uses an empirical-Bernstein upper bound (Maurer-Pontil) over a fixed grid of acceptance
-    fractions, Bonferroni-corrected across the grid. So the data-dependent threshold keeps a real
-    high-probability guarantee. The README explains the bound, the grid, and the candidates lever.
+def subject_losses(scores, errors, subjects, threshold, epsilon):
+    """Mean accepted excess error per patient, shifted into [0, 1].
+
+    The expected loss is at most epsilon exactly when the accepted-set risk is at most epsilon.
     """
-    order = np.argsort(scores)
-    scores = np.asarray(scores)[order]
-    errors = np.clip(np.asarray(errors)[order], 0.0, 1.0)
-    n = len(errors)
-    k = np.arange(1, n + 1)
-    mean = np.cumsum(errors) / k
-    variance = np.maximum(np.cumsum(errors ** 2) / k - mean ** 2, 0.0) * k / np.maximum(k - 1, 1)
-    grid = np.unique(np.linspace(1, n, min(candidates, n)).round().astype(int)) - 1
-    log_term = np.log(2.0 * len(grid) / alpha)
-    bound = (mean[grid] + np.sqrt(2 * variance[grid] * log_term / k[grid])
-             + 7 * log_term / (3 * np.maximum(k[grid] - 1, 1)))
-    valid = bound <= epsilon
-    if not valid.any():
-        return float("-inf")
-    return float(scores[grid[np.flatnonzero(valid)[-1]]])
+    _, owner = np.unique(subjects, return_inverse=True)
+    excess = np.where(scores <= threshold, errors - epsilon, 0.0)
+    return np.bincount(owner, weights=excess) / np.bincount(owner) + epsilon
 
 
-def mondrian_thresholds(scores, errors, groups, epsilon, alpha, minimum, candidates=8):
-    """One risk-controlled threshold per group; groups with too few slices default to escalate."""
-    scores, errors, groups = np.asarray(scores), np.asarray(errors), np.asarray(groups)
-    thresholds = {}
-    for name in np.unique(groups):
-        pick = groups == name
-        if pick.sum() < minimum:
-            thresholds[str(name)] = float("-inf")
-        else:
-            thresholds[str(name)] = risk_controlled_threshold(scores[pick], errors[pick], epsilon, alpha, candidates)
-    return thresholds
+def risk_p_value(losses, epsilon, delta):
+    """Betting p-value (Waudby-Smith and Ramdas) against an expected loss of epsilon or more."""
+    steps = np.arange(1, len(losses) + 1)
+    means = (0.5 + np.cumsum(losses)) / (steps + 1)
+    variances = (0.25 + np.cumsum((losses - means) ** 2)) / (steps + 1)
+    prior = np.concatenate(([0.25], variances[:-1]))
+    bets = np.minimum(np.sqrt(2 * np.log(1 / delta) / (len(losses) * prior)), 1 / (1 - epsilon))
+    wealth = np.cumprod(1 + bets * (epsilon - losses))
+    return float(1 / max(wealth.max(), 1.0))
 
 
-def accepted_groups(scores, groups, thresholds):
-    """Boolean accept mask using each slice's group-specific threshold."""
-    scores = np.asarray(scores)
-    groups = np.asarray(groups).astype(str)
-    limit = np.full(scores.shape, float("-inf"))
-    for name, value in thresholds.items():
-        limit[groups == str(name)] = value
-    return scores <= limit
+def risk_controlled_threshold(scores, errors, subjects, candidates, epsilon, alpha):
+    """Largest candidate certified at risk epsilon, Bonferroni-corrected, or -inf when none is.
+
+    Validity rests on candidates fixed without the calibration data and on a random patient order.
+    """
+    scores, errors = np.asarray(scores), np.asarray(errors)
+    if not (0 < epsilon < 1 and 0 < alpha < 1):
+        raise ValueError("epsilon and alpha must lie strictly between 0 and 1")
+    if np.isnan(scores).any() or not ((errors >= 0) & (errors <= 1)).all():
+        raise ValueError("scores must not be NaN and errors must lie in [0, 1]")
+    delta = alpha / len(candidates)
+    order = np.random.default_rng(SEED).permutation(len(np.unique(subjects)))
+    certified = [t for t in candidates
+                 if risk_p_value(subject_losses(scores, errors, subjects, t, epsilon)[order], epsilon, delta) <= delta]
+    return float(max(certified, default=-np.inf))
+
+
+def candidate_thresholds(table, levels):
+    """Residual quantiles per contrast, taken from a split separate from calibration."""
+    return {name: np.quantile(part["residual"], levels) for name, part in table.groupby("contrast")}
+
+
+def scan_tolerances(table):
+    """Mean error of the fully sampled scan per contrast with patients weighted equally."""
+    patients = table.groupby(["contrast", "subject"])["full_error"].mean()
+    return patients.groupby("contrast").mean().to_dict()
+
+
+def noise_limits(table):
+    """Highest noise level per contrast, taken from a split separate from calibration."""
+    return table.groupby("contrast")["noise"].max().to_dict()
+
+
+def gate_scores(table, limits):
+    """Residual of each slice, infinite when its noise exceeds the limit of its contrast or no limit exists."""
+    return table["residual"].where(table["noise"] <= table["contrast"].map(limits).astype(float), np.inf)
+
+
+def contrast_thresholds(table, candidates, tolerances, alpha):
+    """One risk-controlled threshold per contrast at the tolerance of that contrast."""
+    return {name: risk_controlled_threshold(part["score"], part["error"], part["subject"],
+                                            candidates[name], tolerances[name], alpha)
+            for name, part in table.groupby("contrast")}
+
+
+def accepted_slices(table, thresholds):
+    """Boolean accept mask under each contrast's threshold; contrasts without one are rejected."""
+    limits = table["contrast"].map(thresholds).astype(float)
+    return (table["score"] <= limits).to_numpy()
+
+
+def gate_verdicts(table, gate):
+    """Table with the score and verdict of every slice under a saved gate."""
+    table = table.assign(score=gate_scores(table, gate["noise_limits"]))
+    return table.assign(certified=accepted_slices(table, gate["thresholds"]))
+
+
+def risk_weights(table):
+    """Slice weights that keep certified slices only and count patients equally."""
+    return (table["certified"] / table.groupby("subject")["error"].transform("size")).to_numpy()
+
+
+def realized_risk(table, column="error"):
+    """Weighted mean of an error column over certified slices; the default is the risk that the gate controls."""
+    weights = risk_weights(table)
+    return float(np.average(table[column], weights=weights)) if weights.any() else float("nan")

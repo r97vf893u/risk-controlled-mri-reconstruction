@@ -28,6 +28,10 @@ services:
     <<: *app
     command: ["python", "evaluation/sweep.py"]
 
-  test:                                  # metrics unit tests
+  stress:                                # gate response to harder scans, runs after calibrate
+    <<: *app
+    command: ["python", "evaluation/stress.py"]
+
+  test:                                  # unit tests
     <<: *app
     command: ["pytest", "-q"]

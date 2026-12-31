@@ -1,166 +1,139 @@
-"""Tests for the empirical-Bernstein risk-control gate."""
-
+"""Risk control with patients as the sampling unit."""
 import numpy as np
+import pandas as pd
 import pytest
 
-from src.gate import (
-    accepted_groups,
-    mondrian_thresholds,
-    risk_controlled_threshold,
-)
+from gate import (accepted_slices, candidate_thresholds, contrast_thresholds, gate_scores, gate_verdicts,
+                  noise_limits, realized_risk, risk_controlled_threshold, risk_p_value, scan_tolerances, subject_losses)
+
+CANDIDATES = (0.5, 0.75, 1.0)
 
 
-def calibration_pair(n=400, seed=0):
-    """Sorted scores with error that rises with score."""
-    rng = np.random.default_rng(seed)
-    scores = np.sort(rng.uniform(0.0, 1.0, size=n))
-    errors = np.clip(scores * 0.3 + rng.normal(0.0, 0.05, size=n), 0.0, 1.0)
-    return scores, errors
+def cohort(errors, slices=18, seed=0):
+    """Uniform scores with one error level per patient."""
+    scores = np.random.default_rng(seed).random(len(errors) * slices)
+    return scores, np.repeat(errors, slices), np.repeat(np.arange(len(errors)), slices)
 
 
-# risk_controlled_threshold
-
-def test_threshold_is_an_observed_score_or_neg_inf():
-    scores, errors = calibration_pair()
-    t = risk_controlled_threshold(scores, errors, epsilon=0.2, alpha=0.1)
-    assert t == float("-inf") or np.isclose(scores, t).any()
-
-
-def test_accepted_empirical_risk_within_tolerance():
-    """The bound dominates the empirical mean, so accepted risk stays at or below epsilon."""
-    scores, errors = calibration_pair()
-    epsilon = 0.2
-    t = risk_controlled_threshold(scores, errors, epsilon=epsilon, alpha=0.1)
-    assert t > float("-inf")
-    accepted = scores <= t
-    assert accepted.any()
-    assert errors[accepted].mean() <= epsilon + 1e-9
+def reference_p_value(losses, epsilon, delta):
+    """Direct patient-by-patient betting p-value."""
+    wealth, best, variance, seen, spread = 1.0, 1.0, 0.25, 0.5, 0.25
+    for i, loss in enumerate(losses, start=1):
+        bet = min((2 * np.log(1 / delta) / (len(losses) * variance)) ** 0.5, 1 / (1 - epsilon))
+        wealth *= 1 + bet * (epsilon - loss)
+        best = max(best, wealth)
+        seen += loss
+        spread += (loss - seen / (i + 1)) ** 2
+        variance = spread / (i + 1)
+    return 1 / best
 
 
-def test_threshold_monotonic_in_epsilon():
-    """Looser tolerance never lowers the threshold."""
-    scores, errors = calibration_pair()
-    last = float("-inf")
-    for epsilon in [0.02, 0.05, 0.1, 0.2, 0.4, 0.8]:
-        t = risk_controlled_threshold(scores, errors, epsilon=epsilon, alpha=0.1)
-        assert t >= last - 1e-12
-        last = t
+def test_subject_losses_weight_patients_equally():
+    losses = subject_losses(np.array([0.1, 0.9, 0.1]), np.array([0.5, 1.0, 0.0]),
+                            np.array(["a", "a", "b"]), threshold=0.5, epsilon=0.2)
+    assert losses == pytest.approx([0.35, 0.0])
 
 
-def test_accepts_everything_when_error_free_and_lenient():
-    scores = np.linspace(0.0, 1.0, 300)
-    errors = np.zeros_like(scores)
-    t = risk_controlled_threshold(scores, errors, epsilon=0.2, alpha=0.1)
-    assert np.isclose(t, scores.max())
-    assert (scores <= t).all()
+@pytest.mark.parametrize("losses, expected", [([0.0], 0.8), ([1.0], 1.0)])
+def test_p_value_known_values(losses, expected):
+    assert risk_p_value(np.array(losses), epsilon=0.2, delta=0.1) == pytest.approx(expected)
 
 
-def test_escalates_when_tolerance_unreachable():
-    scores, errors = calibration_pair()
-    t = risk_controlled_threshold(scores, errors, epsilon=1e-9, alpha=0.1)
-    assert t == float("-inf")
+def test_p_value_matches_reference():
+    losses = np.random.default_rng(0).beta(1.0, 9.0, 47)
+    assert risk_p_value(losses, 0.2, 0.03) == pytest.approx(reference_p_value(losses, 0.2, 0.03))
 
 
-def test_unsorted_input_matches_sorted():
-    scores, errors = calibration_pair(seed=3)
-    t_sorted = risk_controlled_threshold(scores, errors, epsilon=0.2, alpha=0.1)
-    perm = np.random.default_rng(1).permutation(len(scores))
-    t_shuffled = risk_controlled_threshold(
-        scores[perm], errors[perm], epsilon=0.2, alpha=0.1
-    )
-    assert t_sorted == t_shuffled
+def test_low_risk_certifies_largest_candidate():
+    assert risk_controlled_threshold(*cohort(np.full(47, 0.1)), CANDIDATES, 0.2, 0.1) == 1.0
 
 
-def test_tighter_alpha_is_not_more_permissive():
-    """Smaller alpha widens the bound, so it accepts no more."""
-    scores, errors = calibration_pair(seed=5)
-    t_loose = risk_controlled_threshold(scores, errors, epsilon=0.2, alpha=0.2)
-    t_strict = risk_controlled_threshold(scores, errors, epsilon=0.2, alpha=0.01)
-    assert t_strict <= t_loose + 1e-12
+@pytest.mark.parametrize("candidates, expected", [((1.0,), 1.0), (CANDIDATES, -np.inf)])
+def test_extra_candidates_raise_the_bar(candidates, expected):
+    """A risk of 0.15 passes one test at alpha but not three corrected tests."""
+    assert risk_controlled_threshold(*cohort(np.full(47, 0.15)), candidates, 0.2, 0.1) == expected
 
 
-# mondrian_thresholds
-
-def test_mondrian_is_per_group_and_string_keyed():
-    scores, errors = calibration_pair()
-    groups = np.where(np.arange(len(scores)) % 2 == 0, "T1", "T2")
-    thresholds = mondrian_thresholds(
-        scores, errors, groups, epsilon=0.2, alpha=0.1, minimum=10
-    )
-    assert set(thresholds) == {"T1", "T2"}
-    assert all(isinstance(name, str) for name in thresholds)
+def test_selects_partial_acceptance():
+    scores, _, subjects = cohort(np.zeros(100))
+    errors = np.where(scores > 0.5, 0.9, 0.0)
+    assert risk_controlled_threshold(scores, errors, subjects, CANDIDATES, 0.2, 0.1) == 0.5
 
 
-def test_mondrian_small_group_escalates():
-    scores = np.concatenate([np.linspace(0, 1, 200), np.linspace(0, 1, 3)])
-    errors = np.concatenate([np.zeros(200), np.zeros(3)])
-    groups = np.array(["big"] * 200 + ["tiny"] * 3)
-    thresholds = mondrian_thresholds(
-        scores, errors, groups, epsilon=0.2, alpha=0.1, minimum=10
-    )
-    assert thresholds["tiny"] == float("-inf")
-    assert thresholds["big"] > float("-inf")
+def test_infinite_scores_are_rejected_during_fitting():
+    """Slices over the noise limit fail every threshold, and their errors do not block certification."""
+    scores, _, subjects = cohort(np.zeros(100))
+    errors = np.where(scores > 0.5, 0.9, 0.0)
+    scores = np.where(scores > 0.5, np.inf, scores)
+    assert risk_controlled_threshold(scores, errors, subjects, CANDIDATES, 0.2, 0.1) == 1.0
 
 
-def test_mondrian_matches_per_group_single_call():
-    scores, errors = calibration_pair(seed=7)
-    groups = np.where(scores < 0.5, "low", "high")
-    thresholds = mondrian_thresholds(
-        scores, errors, groups, epsilon=0.3, alpha=0.1, minimum=5
-    )
-    for name in ("low", "high"):
-        pick = groups == name
-        expected = risk_controlled_threshold(
-            scores[pick], errors[pick], epsilon=0.3, alpha=0.1
-        )
-        assert thresholds[name] == expected
+@pytest.mark.parametrize("patients, error", [(47, 0.25), (3, 0.0)])
+def test_escalates_without_evidence(patients, error):
+    scores, errors, subjects = cohort(np.full(patients, error))
+    assert risk_controlled_threshold(scores, errors, subjects, CANDIDATES, 0.2, 0.1) == -np.inf
 
 
-# accepted_groups
-
-def test_accepted_mask_uses_group_thresholds():
-    scores = np.array([0.1, 0.4, 0.6, 0.9])
-    groups = np.array(["A", "A", "B", "B"])
-    thresholds = {"A": 0.4, "B": 0.5}
-    mask = accepted_groups(scores, groups, thresholds)
-    assert mask.tolist() == [True, True, False, False]
-
-
-def test_accepted_unknown_group_is_rejected():
-    scores = np.array([0.1, 0.2])
-    groups = np.array(["A", "Z"])
-    mask = accepted_groups(scores, groups, {"A": 1.0})
-    assert mask.tolist() == [True, False]
+@pytest.mark.parametrize("means", [np.full(46, 0.2), np.repeat([0.05, 0.35], 23)], ids=["stable", "drift"])
+def test_false_certification_rate(means):
+    """Correlated slices at a true risk of epsilon certify in at most alpha of the trials."""
+    rng = np.random.default_rng(0)
+    certified = [np.isfinite(risk_controlled_threshold(
+        *cohort(rng.beta(2.5 * means, 2.5 * (1 - means)), seed=trial), CANDIDATES, 0.2, 0.1)) for trial in range(400)]
+    assert np.mean(certified) <= 0.1
 
 
-def test_accepted_neg_inf_threshold_rejects_group():
-    scores = np.array([0.0, -5.0, 0.3])
-    groups = np.array(["g", "g", "g"])
-    mask = accepted_groups(scores, groups, {"g": float("-inf")})
-    assert not mask.any()
+@pytest.mark.parametrize("scores, errors, epsilon, alpha", [
+    ([np.nan], [0.1], 0.2, 0.1), ([0.1], [np.nan], 0.2, 0.1), ([0.1], [1.5], 0.2, 0.1),
+    ([0.1], [0.1], 1.0, 0.1), ([0.1], [0.1], 0.2, 0.0),
+])
+def test_invalid_input_raises(scores, errors, epsilon, alpha):
+    with pytest.raises(ValueError):
+        risk_controlled_threshold(scores, errors, ["a"], CANDIDATES, epsilon, alpha)
 
 
-def test_full_pipeline_respects_per_group_risk():
-    """Fitted thresholds keep each accepted contrast at or below the tolerance."""
-    rng = np.random.default_rng(11)
-    n = 600
-    groups = rng.choice(["T1", "T2", "FLAIR"], size=n)
-    scores = rng.uniform(0, 1, size=n)
-    base = {"T1": 0.1, "T2": 0.2, "FLAIR": 0.5}
-    errors = np.clip(
-        scores * np.array([base[g] for g in groups]) + rng.normal(0, 0.03, n),
-        0.0, 1.0,
-    )
-    epsilon = 0.15
-    thresholds = mondrian_thresholds(
-        scores, errors, groups, epsilon=epsilon, alpha=0.1, minimum=20
-    )
-    mask = accepted_groups(scores, groups, thresholds)
-    for name in np.unique(groups):
-        sel = mask & (groups == name)
-        if sel.any():
-            assert errors[sel].mean() <= epsilon + 1e-9
+def test_contrasts_are_calibrated_separately():
+    parts = []
+    for name, scale in (("T1", 1.0), ("T2", 2.0)):
+        scores, errors, subjects = cohort(np.full(47, 0.3))
+        parts.append(pd.DataFrame({"residual": scale * scores, "error": errors,
+                                   "subject": subjects, "contrast": name}))
+    table = pd.concat(parts, ignore_index=True)
+    table["score"] = table["residual"]
+    candidates = candidate_thresholds(table, (0.5, 1.0))
+    thresholds = contrast_thresholds(table, candidates, {"T1": 0.5, "T2": 0.2}, 0.1)
+    assert candidates["T2"] == pytest.approx(2 * candidates["T1"])
+    assert thresholds == {"T1": pytest.approx(candidates["T1"][-1]), "T2": -np.inf}
 
 
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-v"]))
+def test_tolerances_weight_patients_equally():
+    table = pd.DataFrame({"contrast": ["T1"] * 3 + ["T2"], "subject": ["a", "a", "b", "a"],
+                          "full_error": [0.1, 0.3, 0.6, 0.5]})
+    assert scan_tolerances(table) == pytest.approx({"T1": 0.4, "T2": 0.5})
+
+
+def test_noise_over_limit_overrides_residual():
+    monitor = pd.DataFrame({"contrast": ["T1", "T1", "T2"], "noise": [0.1, 0.2, 0.5]})
+    table = pd.DataFrame({"contrast": ["T1", "T1", "T2", "FLAIR"], "noise": [0.2, 0.3, 0.3, 0.0],
+                          "residual": [0.4, 0.1, 0.2, 0.0]})
+    assert gate_scores(table, noise_limits(monitor)).tolist() == [0.4, np.inf, 0.2, np.inf]
+
+
+def test_accept_mask():
+    table = pd.DataFrame({"score": [0.4, 0.5, 0.1, 0.0], "contrast": ["T1", "T1", "T2", "FLAIR"]})
+    assert accepted_slices(table, {"T1": 0.4, "T2": -np.inf}).tolist() == [True, False, False, False]
+    assert not accepted_slices(table, {}).any()
+
+
+def test_verdict_needs_low_noise_and_low_residual():
+    table = pd.DataFrame({"contrast": "T1", "noise": [0.1, 0.3, 0.1], "residual": [0.4, 0.4, 0.6]})
+    verdicts = gate_verdicts(table, {"noise_limits": {"T1": 0.2}, "thresholds": {"T1": 0.5}})
+    assert verdicts["certified"].tolist() == [True, False, False]
+
+
+@pytest.mark.parametrize("certified, expected", [
+    ([True, True, True], 0.25), ([True, False, True], 0.3), ([False] * 3, float("nan")),
+])
+def test_realized_risk_weights_patients_equally(certified, expected):
+    table = pd.DataFrame({"subject": ["a", "a", "b"], "error": [0.1, 0.1, 0.4], "certified": certified})
+    assert realized_risk(table) == pytest.approx(expected, nan_ok=True)
